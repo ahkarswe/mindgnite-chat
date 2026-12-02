@@ -101,6 +101,32 @@
   word-break: break-word;
 }
 
+.mg-msg-text strong {
+  font-weight: 700;
+}
+
+.mg-msg-text code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.92em;
+}
+
+.mg-msg-text a {
+  color: #2563eb;
+  text-decoration: underline;
+}
+
+.mg-msg-text ul {
+  margin: 6px 0;
+  padding-left: 20px;
+}
+
+.mg-msg-text li {
+  margin: 3px 0;
+}
+
 .mg-msg-user {
   align-self: flex-end;
   background: #2563eb;

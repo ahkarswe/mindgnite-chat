@@ -9,7 +9,7 @@
 
 defined('ABSPATH') || exit;
 
-define('MINDGNITE_CHAT_VERSION', '1.0.0');
+define('MINDGNITE_CHAT_VERSION', '1.0.1');
 define('MINDGNITE_CHAT_OPTION_URL', 'mindgnite_chat_backend_url');
 define('MINDGNITE_CHAT_OPTION_LANG', 'mindgnite_chat_default_language');
 

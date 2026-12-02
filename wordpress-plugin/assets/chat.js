@@ -116,13 +116,70 @@
     );
   }
 
+  function escapeHtml(value) {
+    return value.replace(/[&<>'"]/g, (character) => {
+      const entities = {
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        "'": '&#39;',
+        '"': '&quot;',
+      };
+      return entities[character];
+    });
+  }
+
+  function renderInlineMarkdown(value) {
+    let html = escapeHtml(value);
+    html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+    html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    html = html.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+    return html;
+  }
+
+  function renderMarkdown(value) {
+    const lines = String(value || '').replace(/\r\n/g, '\n').split('\n');
+    const output = [];
+    let inList = false;
+
+    lines.forEach((line) => {
+      const listMatch = line.match(/^\s*[-*]\s+(.+)$/);
+      if (listMatch) {
+        if (!inList) {
+          output.push('<ul>');
+          inList = true;
+        }
+        output.push(`<li>${renderInlineMarkdown(listMatch[1])}</li>`);
+        return;
+      }
+
+      if (inList) {
+        output.push('</ul>');
+        inList = false;
+      }
+
+      if (line.trim() === '') {
+        output.push('<br>');
+      } else {
+        output.push(`${renderInlineMarkdown(line)}<br>`);
+      }
+    });
+
+    if (inList) output.push('</ul>');
+    return output.join('').replace(/(<br>)+$/, '');
+  }
+
   function appendMessage(role, text, sources, isError) {
     const bubble = document.createElement('div');
     bubble.className = 'mg-msg mg-msg-' + role + (isError ? ' mg-msg-error' : '');
 
     const textEl = document.createElement('div');
     textEl.className = 'mg-msg-text';
-    textEl.textContent = text;
+    if (role === 'assistant' && !isError) {
+      textEl.innerHTML = renderMarkdown(text);
+    } else {
+      textEl.textContent = text;
+    }
     bubble.appendChild(textEl);
 
     if (Array.isArray(sources) && sources.length > 0) {
