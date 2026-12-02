@@ -7,6 +7,8 @@ import {
 } from '../backend/src/services/ai.service';
 import { RetrievalResult } from '../backend/src/types';
 
+const originalFetch = globalThis.fetch;
+
 describe('AI Provider Mock & Prompt Injection Resistance', () => {
   it('creates MockAIProvider when AI_PROVIDER=mock', () => {
     const provider = createAIProvider(loadConfig({ AI_PROVIDER: 'mock' }));
@@ -50,5 +52,34 @@ describe('AI Provider Mock & Prompt Injection Resistance', () => {
 
     expect(answer).toContain('[filtered]');
     expect(answer).toContain('https://mindgnite.com/k8s-pods/');
+  });
+
+  it('uses max_completion_tokens for Azure/OpenAI-compatible chat requests', async () => {
+    let requestBody: Record<string, unknown> | undefined;
+    globalThis.fetch = async (_input, init) => {
+      requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      return new Response(JSON.stringify({ choices: [{ message: { content: 'Test answer' } }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    };
+
+    try {
+      const provider = createAIProvider(
+        loadConfig({
+          AI_PROVIDER: 'openai',
+          AI_API_KEY: 'test-key',
+          AI_MODEL: 'gpt-4o-mini',
+          AI_BASE_URL: 'https://example.azure.com/openai/deployments/test?api-version=2025-01-01',
+        })
+      );
+
+      await provider.generateAnswer({ question: 'What is AWS?', targetLanguage: 'en', retrieved: [], history: [] });
+
+      expect(requestBody?.max_completion_tokens).toBe(900);
+      expect(requestBody).not.toHaveProperty('max_tokens');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

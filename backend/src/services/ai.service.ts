@@ -107,7 +107,8 @@ export class OpenAICompatibleProvider implements AIProvider {
           model: this.model,
           messages,
           temperature: 0.2,
-          max_tokens: 900,
+          // Azure OpenAI deployments reject the legacy max_tokens field for newer models.
+          max_completion_tokens: 900,
         }),
         signal: controller.signal,
       });
