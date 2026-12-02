@@ -1,0 +1,206 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Mindgnite AI Chatbot single-host deployment on Amazon EC2.
+
+Parameters:
+  VpcCidr:
+    Type: String
+    Default: 10.42.0.0/16
+  PublicSubnetCidr:
+    Type: String
+    Default: 10.42.1.0/24
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.micro, t3.small, t3.medium]
+  UbuntuAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm-ssd-gp3/ami-id
+    Description: Regional Ubuntu 24.04 LTS AMI from the AWS public SSM parameter.
+  DomainName:
+    Type: String
+    Default: chat.mindgnite.com
+    Description: DNS name that will point to the allocated public IP.
+  RepositoryUrl:
+    Type: String
+    Description: Git URL containing this application.
+  RepositoryBranch:
+    Type: String
+    Default: main
+
+Resources:
+  ChatbotVpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: mindgnite-chatbot-vpc
+
+  ChatbotInternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  ChatbotVpcGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      InternetGatewayId: !Ref ChatbotInternetGateway
+      VpcId: !Ref ChatbotVpc
+
+  ChatbotPublicSubnet:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref ChatbotVpc
+      CidrBlock: !Ref PublicSubnetCidr
+      MapPublicIpOnLaunch: true
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags:
+        - Key: Name
+          Value: mindgnite-chatbot-public
+
+  ChatbotRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref ChatbotVpc
+
+  ChatbotDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: ChatbotVpcGatewayAttachment
+    Properties:
+      RouteTableId: !Ref ChatbotRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref ChatbotInternetGateway
+
+  ChatbotSubnetRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      RouteTableId: !Ref ChatbotRouteTable
+      SubnetId: !Ref ChatbotPublicSubnet
+
+  ChatbotSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public HTTPS for Mindgnite chatbot.
+      VpcId: !Ref ChatbotVpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: HTTP for ACME validation and redirect.
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS chatbot endpoint.
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  ChatbotRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  ChatbotInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref ChatbotRole]
+
+  ChatbotInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref UbuntuAmiId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref ChatbotInstanceProfile
+      SubnetId: !Ref ChatbotPublicSubnet
+      SecurityGroupIds: [!Ref ChatbotSecurityGroup]
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 30
+            VolumeType: gp3
+            Encrypted: true
+            DeleteOnTermination: true
+      Tags:
+        - Key: Name
+          Value: mindgnite-chatbot
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -euxo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y ca-certificates curl git nginx certbot python3-certbot-nginx
+          install -m 0755 -d /etc/apt/keyrings
+          curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+          chmod a+r /etc/apt/keyrings/docker.asc
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo $VERSION_CODENAME) stable" > /etc/apt/sources.list.d/docker.list
+          apt-get update
+          apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+          snap install amazon-ssm-agent --classic || true
+          systemctl enable --now amazon-ssm-agent || true
+          systemctl enable --now docker
+          mkdir -p /opt/mindgnite-chat
+          git clone --depth 1 --branch ${RepositoryBranch} ${RepositoryUrl} /opt/mindgnite-chat
+          cp /opt/mindgnite-chat/.env.example /opt/mindgnite-chat/.env
+          chown -R ubuntu:ubuntu /opt/mindgnite-chat
+          cat > /etc/nginx/sites-available/mindgnite-chat <<'NGINX'
+          server {
+              listen 80;
+              server_name ${DomainName};
+              location ^~ /internal/ { return 403; }
+              location / {
+                  proxy_pass http://127.0.0.1:3000;
+                  proxy_http_version 1.1;
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+                  proxy_read_timeout 30s;
+              }
+          }
+          NGINX
+          ln -sf /etc/nginx/sites-available/mindgnite-chat /etc/nginx/sites-enabled/mindgnite-chat
+          rm -f /etc/nginx/sites-enabled/default
+          nginx -t
+          systemctl enable --now nginx
+          echo 'Mindgnite bootstrap complete. Configure /opt/mindgnite-chat/.env, then run docker compose -f docker-compose.prod.yml up -d --build.' > /home/ubuntu/BOOTSTRAP_COMPLETE.txt
+
+  ChatbotElasticIp:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: mindgnite-chatbot
+
+  ChatbotElasticIpAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt ChatbotElasticIp.AllocationId
+      InstanceId: !Ref ChatbotInstance
+
+Outputs:
+  InstanceId:
+    Description: EC2 instance ID.
+    Value: !Ref ChatbotInstance
+  SsmCommand:
+    Description: Start a Systems Manager session after the instance is ready.
+    Value: !Sub aws ssm start-session --target ${ChatbotInstance}
+  PublicIp:
+    Description: Point the DNS A record for DomainName to this stable address.
+    Value: !Ref ChatbotElasticIp
+  DomainName:
+    Value: !Ref DomainName
+  SshCommand:
+    Description: SSH command after the instance is ready.
+    Value: !Sub ssh ubuntu@${ChatbotElasticIp}

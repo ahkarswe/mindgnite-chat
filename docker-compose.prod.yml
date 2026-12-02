@@ -1,0 +1,35 @@
+services:
+  chatbot-backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    image: mindgnite-chat-backend:latest
+    container_name: mindgnite-chatbot-prod
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      PORT: "3000"
+      SQLITE_DB_PATH: /app/data/mindgnite.db
+    # Bind only to localhost so the VM reverse proxy (Nginx/Caddy) terminates HTTPS
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - mindgnite_prod_data:/app/data
+    networks:
+      - mindgnite-net
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
+
+volumes:
+  mindgnite_prod_data:
+
+networks:
+  mindgnite-net:
+    driver: bridge
