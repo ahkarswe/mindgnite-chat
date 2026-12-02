@@ -13,6 +13,7 @@ aws cloudformation deploy \
   --parameter-overrides \
     RepositoryUrl=https://github.com/OWNER/REPOSITORY.git \
     RepositoryBranch=main \
+    UbuntuAmiId=REGION_UBUNTU_24_04_AMI_ID \
   --capabilities CAPABILITY_NAMED_IAM
 ```
 
@@ -67,4 +68,4 @@ The SQLite database lives in the named Docker volume. Back it up before upgrades
 - Use Systems Manager Session Manager for administration; the security group does not expose SSH.
 - Do not open port `3000` in the security group.
 - Use AWS Secrets Manager or SSM Parameter Store for a later hardening pass; do not put API keys in CloudFormation parameters or user data.
-- The template resolves the regional Ubuntu 24.04 AMI through AWS Systems Manager and allocates an Elastic IP, so the DNS record remains stable across instance stops and starts.
+- The template accepts a regional Ubuntu 24.04 AMI ID and allocates an Elastic IP, so the DNS record remains stable across instance stops and starts. Verify the AMI owner and region before launching in another region.

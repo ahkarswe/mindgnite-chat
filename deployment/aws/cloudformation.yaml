@@ -13,9 +13,9 @@ Parameters:
     Default: t3.small
     AllowedValues: [t3.micro, t3.small, t3.medium]
   UbuntuAmiId:
-    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
-    Default: /aws/service/canonical/ubuntu/server/24.04/stable/current/amd64/hvm-ssd-gp3/ami-id
-    Description: Regional Ubuntu 24.04 LTS AMI from the AWS public SSM parameter.
+    Type: String
+    Default: ami-0b9493369813fed42
+    Description: Ubuntu 24.04 LTS AMI ID for the selected AWS region.
   DomainName:
     Type: String
     Default: chat.mindgnite.com
