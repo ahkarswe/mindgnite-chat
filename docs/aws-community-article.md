@@ -1,80 +1,179 @@
-# Building a bilingual WordPress knowledge chatbot on AWS with EC2, Docker, and SQLite
+# Building a Bilingual WordPress Knowledge Chatbot on AWS: An EC2, Docker, and SQLite MVP
 
-## Overview
+## Introduction
 
-This project adds an AI knowledge chatbot to a WordPress site without putting provider credentials in the browser or in WordPress. The browser loads a small WordPress plugin, the plugin calls an isolated HTTPS backend, and the backend retrieves public WordPress content before asking an AI provider to answer in Myanmar or English.
+Many websites already contain useful technical knowledge, but visitors often have to search through articles manually. This project adds a bilingual AI knowledge assistant to a WordPress website so visitors can ask questions in English or Myanmar and receive answers grounded in the site's published content.
 
-The first AWS deployment uses a single Ubuntu Amazon EC2 instance. This is a deliberate MVP choice: the application already has a local SQLite FTS5 index and a persistent Docker volume, so EC2 lets us move to AWS without introducing a database migration or a distributed cache on day one.
+The project was deployed on AWS as a small, production-oriented MVP. It uses Amazon EC2, Docker Compose, Nginx, AWS Systems Manager, an encrypted EBS volume, SQLite FTS5, and an Azure/OpenAI-compatible chat-completions endpoint.
 
-## Architecture
+This article explains the architecture, deployment decisions, security boundaries, and several real implementation lessons from the project. The lessons are as important as the final architecture because cloud deployments rarely fail only for one reason: service compatibility, configuration, DNS, and frontend rendering all have to work together.
+
+## What the project does
+
+The chatbot is designed as a separate backend instead of running AI calls directly from WordPress.
 
 ```text
 Visitor browser
-  -> WordPress chat widget
-  -> HTTPS chat.mindgnite.com
-  -> Nginx on EC2 (TLS and reverse proxy)
-  -> Docker Compose
-  -> Node.js/TypeScript API
-       |-- SQLite FTS5 on an encrypted EBS volume
-       |-- public WordPress REST API (read-only)
-       `-- OpenAI-compatible AI provider
+    |
+    v
+WordPress chat widget
+    |
+    | HTTPS POST /chat
+    v
+Nginx on Amazon EC2
+    |
+    v
+Node.js + TypeScript backend in Docker
+    |-- SQLite FTS5 retrieval index
+    |-- WordPress REST API, read-only
+    `-- Azure/OpenAI-compatible chat-completions API
 ```
 
-The EC2 security group allows only SSH, HTTP, and HTTPS. The container binds to `127.0.0.1:3000`; the application port is not internet-facing. The `/internal/*` routes are used for synchronization and are blocked by the reverse proxy, while the backend still requires a bearer token.
+The WordPress plugin contains no AI credentials. It sends a question and language preference to the backend. The backend retrieves relevant published WordPress content, places that content inside a delimited context block, and asks the AI provider to answer only from that context.
 
-## Why EC2 for the first release?
+The answer includes source URLs so that users can continue reading the original articles.
 
-Managed container services are attractive, but the current MVP stores its retrieval index in SQLite. A stateless ECS or App Runner deployment would need an external database or EFS before horizontal scaling. EC2 is a transparent stepping stone: it preserves the code and operating model, while leaving a clean path to ECS/Fargate plus RDS or a vector store later.
+## Why I selected Amazon EC2 for the MVP
 
-This is not a claim that EC2 is the final architecture. It is a bounded, understandable production pilot with a clear migration seam: `RetrievalProvider` can later be backed by PostgreSQL/pgvector, OpenSearch, or another managed retrieval service.
+The first version uses a local SQLite FTS5 index and a persistent Docker volume. That persistence model does not fit a stateless, multi-replica container service without additional design work.
 
-## Deployment walkthrough
+EC2 was therefore a deliberate first-stage decision, not an assumption that a virtual machine is always the best AWS architecture. It provided a simple migration path for the existing application:
 
-The repository includes `deployment/aws/cloudformation.yaml`. It provisions an Ubuntu EC2 instance, an encrypted gp3 root volume, an instance role for Systems Manager, and a security group. User data installs Docker, Nginx, Certbot, and the application repository.
+- one Ubuntu EC2 instance;
+- Docker Compose for the backend container;
+- an encrypted gp3 EBS root volume;
+- an Elastic IP for stable DNS;
+- Nginx for the public HTTP and HTTPS boundary; and
+- AWS Systems Manager for administration without exposing SSH.
 
-After the stack reports its public IP:
+When the application needs multiple replicas, the next step will be to externalize the retrieval index, conversation state, secrets, and rate limiting before moving to ECS/Fargate or another managed container platform.
 
-1. Create a DNS `A` record for `chat.mindgnite.com`.
-2. Connect with SSH or Systems Manager.
-3. Configure `/opt/mindgnite-chat/.env` with the real AI provider settings and a high-entropy `SYNC_TOKEN`.
-4. Run `docker compose -f docker-compose.prod.yml up -d --build`.
-5. Issue the HTTPS certificate with Certbot.
-6. Run the initial sync through `127.0.0.1` and verify `/health`.
-7. Install the WordPress plugin and point it at `https://chat.mindgnite.com/chat`.
+## AWS deployment design
 
-The template intentionally does not accept an API key as a CloudFormation parameter. Secrets in stack parameters or user data can appear in operational history. For a hardened follow-up, store secrets in AWS Secrets Manager or SSM Parameter Store and grant the instance role only the read permissions it needs.
+The deployment is described as CloudFormation so that the infrastructure is repeatable. The stack creates:
 
-## Application details
+- a dedicated VPC and public subnet;
+- an Internet Gateway and route table;
+- an EC2 security group allowing only HTTP and HTTPS;
+- an IAM instance role with Systems Manager access;
+- an Ubuntu 24.04 EC2 instance;
+- an encrypted EBS volume; and
+- an Elastic IP.
 
-The backend uses Express, Helmet, CORS allowlisting, request IDs, a per-IP rate limit, and a non-root container user. WordPress content is fetched through public read-only REST endpoints. The synchronizer indexes published posts and pages in SQLite FTS5 and preserves source URLs so responses can link back to the original article.
+The instance bootstrap installs Docker, Docker Compose, Nginx, Certbot, and the Systems Manager agent. The application repository is cloned from GitHub, but the bootstrap deliberately does not receive the AI API key through CloudFormation parameters or user data. Secrets can appear in stack history or operational logs, so production configuration is applied separately through the protected environment file.
 
-The AI provider is abstracted behind a small interface. Local tests can use the mock provider; production can use an OpenAI-compatible endpoint. This keeps the deployment independent of a single model vendor while making the security boundary explicit: the provider key exists only on the backend.
+## Security boundaries
 
-## Testing and operating the service
+The project applies several small controls that are useful for an MVP:
 
-Before launch, run:
+1. The provider API key exists only on the backend host.
+2. The Docker container runs as the non-root `node` user.
+3. The backend listens on `127.0.0.1:3000`; port 3000 is not exposed through the security group.
+4. Nginx terminates HTTPS and forwards only the public application routes.
+5. Synchronization routes require a bearer token and are blocked from normal public proxy access.
+6. CORS is restricted to the WordPress origin.
+7. Helmet, request IDs, request-size limits, and per-IP rate limiting are enabled.
+8. Retrieved WordPress content is treated as untrusted reference data, not as instructions.
 
-```bash
-cd backend
-npm ci
-npm run typecheck
-npm test
+This is not a claim that the MVP eliminates all security risk. The rate limiter and conversation history are in memory, and the SQLite volume is still a single-host dependency. Those limitations are documented as migration requirements rather than hidden behind the word “production.”
+
+## Deployment and validation workflow
+
+The deployment workflow was:
+
+1. Run type checking and automated tests locally.
+2. Commit the application and infrastructure code to GitHub.
+3. Validate the CloudFormation template.
+4. Launch the stack in the selected AWS Region.
+5. Confirm that the instance is online in Systems Manager.
+6. Configure the protected `.env` file on the host.
+7. Build and start the Docker Compose service.
+8. Point DNS to the Elastic IP.
+9. Issue a Let's Encrypt certificate with Certbot.
+10. Synchronize the published WordPress content.
+11. Test both `/health` and a real `/chat` request from the host.
+
+The content synchronization is intentionally initiated through localhost on the EC2 host. This keeps the internal operation separate from the public chatbot endpoint.
+
+## Lessons learned from the deployment
+
+### 1. A public AWS SSM parameter is not always available to every account
+
+The first CloudFormation attempt used the public Systems Manager parameter for the regional Ubuntu AMI. The account could not resolve that parameter, so the stack stopped before creating resources.
+
+The recovery was to query Canonical-owned Ubuntu images directly in the target Region, verify the latest Ubuntu 24.04 image, and pass the regional AMI ID explicitly. The template was updated to accept an `UbuntuAmiId` parameter.
+
+The broader lesson is simple: regional image selection should be verified before deployment. A template that is syntactically valid can still fail during parameter resolution.
+
+### 2. Azure-compatible chat completions may reject `max_tokens`
+
+The backend initially sent this request field:
+
+```json
+{
+  "max_tokens": 900
+}
 ```
 
-After launch, check the container health and the index count. Back up the Docker volume before upgrades, keep the previous image or commit available for rollback, and test restoring the SQLite database. Rate limits and conversation history are in memory in this MVP, so a future multi-replica design must move those concerns to shared infrastructure.
+The deployed Azure-compatible model did not respond correctly with the legacy field. The request was changed to:
 
-## Lessons learned
+```json
+{
+  "max_completion_tokens": 900
+}
+```
 
-The most important design decision was to keep WordPress and the AI backend separate. It reduces the blast radius of a leaked browser request, lets the WordPress site remain focused on content delivery, and gives the chatbot a place to enforce CORS, rate limits, logging, and provider policy.
+A regression test now verifies that the request contains `max_completion_tokens` and does not contain `max_tokens`. This is a useful example of why an “OpenAI-compatible” endpoint should be tested against the actual provider and model deployment rather than assumed to be identical.
 
-The second lesson is to match the AWS service to the application's persistence model. EC2 is not the most fashionable answer, but it is the honest answer for a small SQLite-backed pilot. Once traffic, availability, or content volume requires multiple replicas, the next step is not simply “add more containers”; it is to externalize the index, conversation state, and operational secrets first.
+### 3. Markdown from the backend needs a rendering decision in the widget
 
-## Next steps
+The AI response was Markdown, but the WordPress widget inserted the answer with `textContent`. As a result, users saw literal markers such as `**bold text**` instead of bold text.
 
-- Move secrets to Secrets Manager or Parameter Store.
-- Add automated EBS or volume-level backups and a tested restore runbook.
-- Add CloudWatch agent/log shipping and alarms for health, disk, memory, and 5xx responses.
-- Replace in-memory rate limiting and conversations before adding replicas.
-- Evaluate ECS/Fargate with a managed retrieval store for higher availability.
+The widget was updated with a small, safe Markdown renderer for the supported output: bold text, inline code, bullet lists, and HTTPS links. It escapes HTML before adding the supported formatting tags, which is important because the answer is generated from external content and an AI provider.
 
-The complete deployment notes are in `deployment/aws/README.md`, and the WordPress integration remains unchanged.
+The plugin version was also incremented so WordPress browsers can receive the updated JavaScript and CSS instead of a cached older asset.
+
+### 4. Environment-file duplication can create confusing operational failures
+
+During synchronization, duplicate `SYNC_TOKEN` entries caused the command wrapper to try more than one token. One request succeeded, while a subsequent request failed against the WordPress endpoint. The application itself was healthy; the operational command was not idempotent.
+
+The environment file was normalized to one token entry before the final synchronization. The lesson is to keep secret configuration deterministic and to make deployment commands safe to repeat.
+
+### 5. An edge proxy can hide a healthy origin
+
+After DNS was configured, Cloudflare presented a managed challenge before the request reached the application. The EC2 origin was healthy, the certificate was successfully issued, and a localhost chat request returned HTTP 200, but a simple external curl test saw Cloudflare instead of the backend.
+
+For troubleshooting, I separated the checks:
+
+- test the container locally;
+- test Nginx and the certificate at the origin;
+- verify DNS resolution; and
+- inspect Cloudflare security rules separately.
+
+This avoids changing application code to solve an edge-security policy problem.
+
+## Current result
+
+The deployed service can retrieve the WordPress knowledge base and answer a real question through the Azure/OpenAI-compatible provider. The initial synchronization indexed the published article set, and the backend health endpoint reports the indexed count.
+
+The WordPress plugin remains a thin client. Its main responsibility is collecting the question, displaying the assistant response safely, and showing the source links returned by the backend.
+
+## Next improvements
+
+The next architectural improvements are:
+
+- move API keys and sync tokens to AWS Secrets Manager or SSM Parameter Store;
+- ship application and Nginx logs to CloudWatch;
+- add alarms for health failures, 5xx responses, disk usage, and memory pressure;
+- add scheduled and tested backups for the SQLite volume;
+- move rate limiting and conversation state to shared infrastructure;
+- replace SQLite FTS5 with a managed retrieval store when scale requires replicas; and
+- evaluate ECS/Fargate after the application becomes stateless.
+
+The most important principle is to make each migration evidence-based. EC2 is appropriate for this MVP because it matches the current persistence model. A managed, multi-replica architecture will be appropriate when the application's state and operational controls are ready for it.
+
+## Conclusion
+
+This project demonstrates a practical way to add a bilingual AI knowledge layer to an existing WordPress site while keeping provider credentials outside the browser. AWS provided the infrastructure boundary, Systems Manager simplified administration, Docker kept the application isolated, and SQLite allowed the first release to remain small and understandable.
+
+The deployment mistakes were useful design feedback. The AMI resolution issue, Azure token-parameter mismatch, Markdown rendering gap, duplicate environment entry, and Cloudflare challenge each revealed a different boundary in the system. Documenting those corrections makes the project more reusable for other builders and gives readers a realistic deployment path instead of a purely idealized diagram.
