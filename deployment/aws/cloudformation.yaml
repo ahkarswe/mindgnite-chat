@@ -201,6 +201,3 @@ Outputs:
     Value: !Ref ChatbotElasticIp
   DomainName:
     Value: !Ref DomainName
-  SshCommand:
-    Description: SSH command after the instance is ready.
-    Value: !Sub ssh ubuntu@${ChatbotElasticIp}
