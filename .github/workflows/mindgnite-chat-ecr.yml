@@ -1,0 +1,101 @@
+name: Mindgnite Chat CI and ECR
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "backend/**"
+      - ".github/workflows/mindgnite-chat-ecr.yml"
+  pull_request:
+    paths:
+      - "backend/**"
+      - ".github/workflows/mindgnite-chat-ecr.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Type-check and compile
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: backend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: backend
+        run: npm ci
+
+      - name: Type-check
+        working-directory: backend
+        run: npm run typecheck
+
+      - name: Compile
+        working-directory: backend
+        run: npm run build
+
+  publish:
+    name: Build and push image to ECR
+    needs: verify
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      AWS_ACCOUNT_ID: ${{ vars.AWS_ACCOUNT_ID }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      AWS_ECR_PUSH_ROLE_ARN: ${{ vars.AWS_ECR_PUSH_ROLE_ARN }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Check required variables
+        run: |
+          test -n "$AWS_ACCOUNT_ID" || { echo "Missing AWS_ACCOUNT_ID repository variable." >&2; exit 1; }
+          test -n "$AWS_REGION" || { echo "Missing AWS_REGION repository variable." >&2; exit 1; }
+          test -n "$AWS_ECR_PUSH_ROLE_ARN" || { echo "Missing AWS_ECR_PUSH_ROLE_ARN repository variable." >&2; exit 1; }
+          test -n "$ECR_REPOSITORY" || { echo "Missing ECR_REPOSITORY repository variable." >&2; exit 1; }
+
+      - name: Configure AWS credentials with GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ECR_PUSH_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+
+      - name: Verify AWS account
+        run: |
+          actual_account_id="$(aws sts get-caller-identity --query Account --output text)"
+          if [ "$actual_account_id" != "$AWS_ACCOUNT_ID" ]; then
+            echo "Assumed account $actual_account_id; expected $AWS_ACCOUNT_ID." >&2
+            exit 1
+          fi
+
+      - name: Log in to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build and push image
+        uses: docker/build-push-action@v7
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: ${{ vars.ECR_REPOSITORY }}:${{ github.sha }}-${{ github.run_attempt }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
